@@ -13,6 +13,10 @@
 #   --uninstall  Stop and disable tailscaled, then remove the package.
 #                Tailnet state (/var/lib/tailscale) is left untouched —
 #                no 'tailscale logout', no purge of configs.
+#   --check      Read-only report: installed version, tailscaled service state,
+#                'tailscale status', node-key expiry fields. Touches nothing —
+#                no install, no service changes, no log writes, no confirmation
+#                prompt. Takes precedence over all other modes. Exits 0.
 #   --yes        Skip all confirmation prompts (unattended / fleet use).
 #                With TAILSCALE_AUTHKEY set, connects without interaction;
 #                without it, the connect step is skipped and logged.
@@ -28,15 +32,17 @@
 #   confirmation (unless --yes), then installs, enables tailscaled, and
 #   connects (auth key if provided, else interactive 'tailscale up').
 #   Idempotent: a second run on an already-installed host detects the existing
-#   package/binary, skips the install, and still exits 0. --uninstall on a
-#   host without Tailscale is a logged no-op that exits 0. Non-interactive
-#   stdin without --yes aborts before any changes (exit 3).
+#   package/binary, skips the install, skips 'tailscale up' when the node is
+#   already connected (a single-use auth key is not burned), and exits 0.
+#   --uninstall on a host without Tailscale is a logged no-op that exits 0.
+#   Non-interactive stdin without --yes aborts before any changes (exit 3).
 #
 # Log:
 #   /var/log/tailscale-install.log  (appended; timestamped; needs sudo)
+#   (--check writes nothing, not even the log.)
 #
 # Exit codes:
-#   0    success (install done, skip, no-op uninstall, --dry-run, --help)
+#   0    success (install done, skip, no-op uninstall, --dry-run, --check, --help)
 #   1    environment error (running as root, /etc/os-release missing)
 #   2    usage error (unrecognised flag)
 #   3    aborted at the confirmation prompt, or non-interactive stdin without --yes
@@ -51,18 +57,71 @@ usage() { sed -n '2,/^set -/p' "$0" | grep '^#' | sed 's/^#[[:space:]]\?//'; }
 
 DRY_RUN=false
 UNINSTALL=false
+CHECK=false
 YES=false
 for arg in "$@"; do
     case "$arg" in
         --dry-run)   DRY_RUN=true ;;
         --uninstall) UNINSTALL=true ;;
+        --check)     CHECK=true ;;
         --yes|-y)    YES=true ;;
         --help|-h)   usage; exit 0 ;;
         *) echo "install-tailscale.sh: unrecognised flag '$arg'" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-# --- logging & error handling -------------------------------------------------------------------------
+# --- --check mode: strictly read-only -------------------------------------------------------------------------------
+# Deliberately placed before the logging helpers, ERR trap, root check, and
+# os-release sourcing: it must not write to /var/log/tailscale-install.log,
+# must not require /etc/os-release, and must never change anything.
+if $CHECK; then
+    echo "=== Tailscale check (read-only) ==="
+    if command -v tailscale &>/dev/null; then
+        echo "Installed:  yes ($(command -v tailscale))"
+        ver=$(tailscale version 2>/dev/null | head -n1 || true)
+        echo "Version:    ${ver:-unknown}"
+
+        # Service state: is-active is queryable without root on systemd hosts.
+        svc=$(systemctl is-active tailscaled.service 2>/dev/null || true)
+        if [[ -n $svc ]]; then
+            echo "Service:    tailscaled.service is $svc"
+        fi
+
+        # Status: try unprivileged first, fall back to sudo (may prompt).
+        if status_out=$(tailscale status 2>/dev/null); then
+            :
+        else
+            status_out=$(sudo tailscale status 2>&1) || true
+        fi
+        echo "--- tailscale status ---"
+        echo "${status_out:-<unavailable>}"
+
+        # Node-key expiry: the CLI exposes it inconsistently across versions,
+        # so scan the JSON payload for any field whose name contains 'expir'
+        # rather than assuming one fixed schema.
+        if json=$(tailscale status --json 2>/dev/null) && [[ -n $json ]]; then
+            if command -v jq &>/dev/null; then
+                expiry=$(printf '%s' "$json" | jq -r '
+                    [paths(scalars) as $p
+                     | select(($p[-1] | tostring) | test("expir"; "i"))
+                     | "\($p | map(tostring) | join(".")) = \(getpath($p))"
+                    ] | .[]' 2>/dev/null || true)
+                if [[ -n $expiry ]]; then
+                    echo "Key expiry: $(printf '%s' "$expiry" | paste -sd'; ' -)"
+                else
+                    echo "Key expiry: no expiry field in this CLI's JSON output; check the admin console"
+                fi
+            else
+                echo "Key expiry: install 'jq' (or check the admin console) to read node-key expiry"
+            fi
+        fi
+    else
+        echo "Installed:  no ('tailscale' not found in PATH)"
+    fi
+    exit 0
+fi
+
+# --- logging & error handling -------------------------------------------------------------------------------
 log() {  # timestamped line -> terminal + log file
     local line
     line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -236,7 +295,7 @@ else
     fi
     PLAN_BLOCK+="
   Daemon:     systemctl enable --now tailscaled.service
-  Connect:    $(if [[ -n ${TAILSCALE_AUTHKEY:-} ]]; then echo "tailscale up --authkey=<redacted>"; else echo "interactive 'tailscale up' (auth URL)"; fi)"
+  Connect:    $(if [[ -n ${TAILSCALE_AUTHKEY:-} ]]; then echo "tailscale up --authkey=<redacted> (skipped if already connected)"; else echo "interactive 'tailscale up' (auth URL)"; fi)"
     PLAN_SUMMARY="install plan detected on ${PRETTY_NAME:-$DISTRO_FAMILY}: method=$PLAN_METHOD detail='$PLAN_DETAIL' already_installed=$ALREADY_INSTALLED"
 fi
 
@@ -307,13 +366,24 @@ else
     run sudo systemctl enable --now tailscaled.service
 
     # --- connect ---------------------------------------------------------------------------------------------------------
+    # Second run must be a clean no-op: if the node is already connected, never
+    # run 'tailscale up' again — re-running it with a single-use auth key would
+    # fail and turn the no-op into an error.
+    backend=$(tailscale status --backend 2>/dev/null || sudo tailscale status --backend 2>/dev/null || echo unknown)
     if [[ -n ${TAILSCALE_AUTHKEY:-} ]]; then
-        log "Connecting with TAILSCALE_AUTHKEY (redacted)..."
-        log "+ sudo tailscale up --authkey=********"   # deliberately NOT run(): keeps the key out of the log
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY"
-        log "=== tailscale status ==="
-        tailscale status | sudo tee -a "$LOG_FILE" >/dev/null
-        tailscale status
+        if [[ $backend == "Running" ]]; then
+            log "Already connected to the tailnet (backend state: Running); skipping 'tailscale up' (no-op)."
+            log "=== tailscale status ==="
+            tailscale status | sudo tee -a "$LOG_FILE" >/dev/null
+            tailscale status
+        else
+            log "Connecting with TAILSCALE_AUTHKEY (redacted)..."
+            log "+ sudo tailscale up --authkey=********"   # deliberately NOT run(): keeps the key out of the log
+            sudo tailscale up --authkey="$TAILSCALE_AUTHKEY"
+            log "=== tailscale status ==="
+            tailscale status | sudo tee -a "$LOG_FILE" >/dev/null
+            tailscale status
+        fi
     elif $YES; then
         log "Connect skipped: --yes set but TAILSCALE_AUTHKEY not provided. Run 'sudo tailscale up' later."
     elif [[ ! -t 0 ]]; then
