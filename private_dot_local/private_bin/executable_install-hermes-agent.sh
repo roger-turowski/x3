@@ -67,6 +67,7 @@ After=network-online.target
 
 [Container]
 Image=$IMAGE
+AutoUpdate=registry
 ContainerName=hermes
 Exec=gateway run
 Environment=HERMES_UID=$HERMES_UID
@@ -89,6 +90,7 @@ echo "[6/7] Activating service"
 systemctl --user reset-failed hermes.service 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user restart hermes.service
+systemctl --user enable --now podman-auto-update.timer
 
 echo "[7/7] Boot persistence (linger)"
 loginctl enable-linger "$HERMES_USER" 2>/dev/null || \
