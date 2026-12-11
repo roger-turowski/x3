@@ -37,7 +37,7 @@ fi
 
 # Add HuggingFace to the search path
 if [[ -f ${HOME}/.local/bin/hf ]]; then
-  env PATH="/home/roger/.local/bin:$PATH"
+  export PATH="$PATH:${HOME}/.local/bin/hf"
 fi
 
 # Set the shell prompt
